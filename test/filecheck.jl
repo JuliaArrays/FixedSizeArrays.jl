@@ -82,6 +82,13 @@ const fc_run_size_reload_checks = VERSION >= v"1.12"
 # forwarded as is.
 const fc_run_roots_forwarding_checks = VERSION >= v"1.13.1"
 
+# Loops over a reversed range `length(a):-1:1` need JuliaLang/julia#65654 for LLVM to elide
+# the bounds checks and vectorize the loop.
+const fc_reversed_loops_skipped = VERSION < v"1.15.0-DEV.1280"
+# With all dimensions static the length is a compile-time constant, and the loops are
+# vectorized also without that change, except on Julia 1.12.
+const fc_reversed_loops_all_static_dims_skipped = v"1.12-" <= VERSION < v"1.13"
+
 # Constant folding of `length` through a `@noinline` call.
 @noinline fc_len(A::AbstractArray) = length(A)
 fc_len_fsv() = fc_len(FixedSizeVector{Float64}(undef, 3))
@@ -172,6 +179,25 @@ fc_getindex_inbounds(A, i, j, k) = @inbounds A[i, j, k]
 fc_node_sum(u, i, j, k) = @inbounds u[1, i, j, k] + u[2, i, j, k] + u[3, i, j, k] + u[4, i, j, k] + u[5, i, j, k]
 const fc_node_val_dims_array = FixedSizeArrayDims{Float64, 4, Tuple{Val{5}, Int, Int, Int}, FixedSizeArrays.default_underlying_storage_type{Float64}}
 fc_setindex_inbounds!(A, i, j, k, x) = (@inbounds A[i, j, k] = x; nothing)
+
+# Loops over a reversed range without `@inbounds`: `s1112` of the TSVC benchmark suite
+# (https://github.com/gbaraldi/JuliaTSVC), and updating a single array in place.
+function fc_reversed_copy!(A, B)
+    checkbounds(A, length(A):-1:1)
+    checkbounds(B, length(A):-1:1)
+    for i in length(A):-1:1
+        A[i] = B[i] + 1
+    end
+    return nothing
+end
+fc_reversed_increment!(A) = (for i in length(A):-1:1; A[i] += 1; end; nothing)
+# Arrays with both static and dynamic dimensions.
+const fc_reversed_mixed_dims_arrays = (
+    FixedSizeArrayDims{Float64, 2, Tuple{Val{5}, Int}, FixedSizeArrays.default_underlying_storage_type{Float64}},
+    fc_node_val_dims_array,
+)
+# Array with all dimensions static, too large for the loops to be fully unrolled.
+const fc_reversed_all_static_dims_array = FixedSizeArrayDims{Float64, 2, Tuple{Val{100}, Val{100}}, FixedSizeArrays.default_underlying_storage_type{Float64}}
 
 # In-place broadcasting.
 fc_broadcast!(A) = (A .= A .+ A; nothing)
@@ -706,6 +732,32 @@ build_is_production_build &&
                 fc_llvm(f, (A, args...))
             end) skip=(VERSION < v"1.13" || f === fc_sum_loop)
         end
+    end
+
+    fc_run_bounds_check_elision_checks &&
+    @testset "loops over a reversed range are vectorized (JuliaLang/julia#65654): $(A)" for A in (
+        FixedSizeArrayDefault{Float64, 1}, FixedSizeArrayDefault{Float64, 2},
+        FixedSizeArrayDefault{Float64, 3}, fc_reversed_mixed_dims_arrays...,
+        fc_reversed_all_static_dims_array,
+    )
+        skipped = A === fc_reversed_all_static_dims_array ? fc_reversed_loops_all_static_dims_skipped : fc_reversed_loops_skipped
+        # The explicit `checkbounds` before the loop can throw, so only check vectorization.
+        @test (@filecheck begin
+            @check "define"
+            @check fc_vector_body
+            @check fc_vector_double
+            fc_llvm(fc_reversed_copy!, (A, A))
+        end) skip=skipped
+        @test (@filecheck begin
+            @check "define"
+            @check_not fc_bounds_error
+            @check fc_vector_body
+            @check_not fc_bounds_error
+            @check "store $fc_vector_double"
+            @check_not fc_bounds_error
+            @check "{{^}}}"
+            fc_llvm(fc_reversed_increment!, (A,))
+        end) skip=skipped
     end
 
     fc_run_bounds_check_elision_checks &&
